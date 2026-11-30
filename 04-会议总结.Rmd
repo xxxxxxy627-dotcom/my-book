@@ -4,4 +4,132 @@
 
 ### 内容一：79号风机与附近风机的温度对比
 
+```python
+import pandas as pd
+import numpy as np
+
+# ==============================
+# 1. 读取数据
+# ==============================
+
+file_path = r"D:\桌面\一二三期数据\二三期外界温度_mean.csv"
+
+try:
+    df = pd.read_csv(file_path, encoding="utf-8-sig")
+except UnicodeDecodeError:
+    df = pd.read_csv(file_path, encoding="gb18030")
+
+# 第一列为时间
+df.rename(columns={df.columns[0]: "时间"}, inplace=True)
+
+df["时间"] = pd.to_datetime(df["时间"], errors="coerce")
+
+df = df.dropna(subset=["时间"])
+df = df.set_index("时间").sort_index()
+
+# ==============================
+# 2. 提取四台风机
+# ==============================
+
+target_ids = [78, 79, 80, 81]
+
+# 兼容完整风机ID和末尾编号
+df.columns = (
+    df.columns.astype(str)
+    .str.strip()
+    .str.replace(r"\.0$", "", regex=True)
+    .str[-2:]
+)
+
+target_cols = [str(i) for i in target_ids]
+
+missing_cols = [
+    c for c in target_cols if c not in df.columns
+]
+
+if missing_cols:
+    raise ValueError(f"未找到以下风机：{missing_cols}")
+
+data = df[target_cols].copy()
+
+# 将温度转换为数值
+data = data.apply(pd.to_numeric, errors="coerce")
+
+data = data.replace([np.inf, -np.inf], np.nan)
+
+# 重复时间点取平均
+data = data.groupby(level=0).mean()
+
+# ==============================
+# 3. 补齐10分钟时间网格
+# ==============================
+
+full_index = pd.date_range(
+    start=data.index.min(),
+    end=data.index.max(),
+    freq="10min"
+)
+
+data = data.reindex(full_index)
+
+# ==============================
+# 4. 逐月统计
+# ==============================
+
+results = []
+
+for month, group in data.resample("MS"):
+
+    for turbine in target_cols:
+
+        s = group[turbine]
+
+        mean = s.mean()
+        median = s.median()
+
+        total = len(s)
+        missing = s.isna().sum()
+
+        results.append({
+            "年月": month.strftime("%Y-%m"),
+            "风机编号": int(turbine),
+            "温度均值": mean,
+            "温度中位数": median,
+            "均值减中位数": mean - median,
+            "缺失数据量": missing,
+            "缺失率(%)": missing / total * 100
+        })
+
+result = pd.DataFrame(results).round(4)
+
+# ==============================
+# 5. 输出结果，标记缺失情况
+# ==============================
+
+display(
+    result.style
+    .format(precision=4)
+    .format({
+        "缺失率(%)": "{:.2f}%",
+        "风机编号": "{:.0f}",
+        "缺失数据量": "{:.0f}"
+    })
+    .map(
+        lambda x: "color: red; font-weight: bold"
+        if x > 0 else "",
+        subset=["缺失数据量", "缺失率(%)"]
+    )
+)
+
+# ==============================
+# 6. 保存结果
+# ==============================
+
+result.to_csv(
+    r"D:\桌面\四台风机逐月温度统计.csv",
+    index=False,
+    encoding="utf-8-sig"
+)
+```
+
 79 号风机在 2023-01 至 2025-10 期间，温度记录值低于其余三台约 3 ℃（冬季和春季最明显，达 6~8 ℃），2025 年 11 月起恢复正常。由此可见，79号风机温度均值偏低与数据缺失率无关，也不是机位位置造成的。偏差有可能是温度测点或采集链路异常产生的。
