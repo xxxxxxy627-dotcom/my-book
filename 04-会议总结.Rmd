@@ -4,6 +4,10 @@
 
 ### 内容一：79号风机与附近风机的温度对比
 
+| 文件 |
+|---|
+| [温度统计](<D:/桌面/四台风机逐月温度统计.csv>) |
+
 ```python
 import pandas as pd
 import numpy as np
