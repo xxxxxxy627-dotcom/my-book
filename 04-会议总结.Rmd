@@ -158,19 +158,22 @@ result.to_csv(
 
 #### 1. LSTM 与 RNN
 
-![LSTM 与 RNN 的温湿度拟合结果](报告插图/01_LSTM_RNN.png)
+- **LSTM与RNN调优交互图**：<iframe src="LSTM_RNN_调优交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
+[在新窗口打开交互图](LSTM_RNN_调优交互图.html)
 
 最终，LSTM 与 RNN 的温度 RMSE 分别为 **1.350 °C** 和 **1.349 °C**，湿度 RMSE 分别为 **3.605** 和 **3.604 个百分点**。
 
 #### 2. Prophet 拟合与调参
 
-![Prophet 调优前后的温湿度拟合结果](报告插图/02_Prophet.png)
+- **Prophet调优交互图**：<iframe src="Prophet_调优交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
+[在新窗口打开交互图](Prophet_调优交互图.html)
 
 调参后，温度 RMSE 从 **2.749 °C 降至 1.346 °C**，湿度 RMSE 从 **6.663 降至 3.582 个百分点**。
 
 #### 3. TimesFM 3.0
 
-![TimesFM 3.0 的温湿度拟合结果](报告插图/03_TimesFM.png)
+- **TimesFM3.0交互图**：<iframe src="TimesFM30_独立交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
+[在新窗口打开交互图](TimesFM30_独立交互图.html)
 
 使用 Google 官方预训练权重，温度和湿度分别输入过去 14 天的序列，各起报输出 1,440 个十分钟预测点。与LSTM以及RNN相同，合并采用 **6 小时半衰期**。
 
@@ -180,13 +183,15 @@ result.to_csv(
 
 ##### XGBoost
 
-![XGBoost 的温湿度拟合结果](报告插图/04_XGBoost.png)
+- **XGBoost交互图**：<iframe src="XGBoost_独立交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
+[在新窗口打开交互图](XGBoost_独立交互图.html)
 
 **XGBoost** 使用历史温湿度特征、预测提前量和一天中的时刻信息，学习相对近期观测水平的变化。温度和湿度都选中树深度 **5** 和 **3 小时合并权重半衰期**。温度 RMSE 为 **1.301 °C**，排名第二。湿度 RMSE 为 **3.416 个百分点**，排名第一，比 TimesFM 3.0 低 **0.017 个百分点**。
 
 ##### TCN
 
-![TCN 的温湿度拟合结果](报告插图/05_TCN.png)
+- **TCN交互图**：<iframe src="TCN_独立交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
+[在新窗口打开交互图](TCN_独立交互图.html)
 
 **TCN** 使用扩张因果卷积提取历史变化。温湿度均选中 **32 个通道**和 **3 小时合并权重半衰期**，温度训练 **5 轮**，湿度训练 **6 轮**。温度 RMSE 为 **1.319 °C**，湿度 RMSE 为 **3.443 个百分点**，两项都排名第三。TCN 的湿度 MAE 为 **2.509 个百分点**，低于 XGBoost 的 **2.534**。
 
