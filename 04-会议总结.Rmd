@@ -149,7 +149,7 @@ result.to_csv(
 
 79 号风机在 2023-01 至 2025-10 期间，温度记录值低于其余三台约 3 ℃（冬季和春季最明显，达 6~8 ℃），2025 年 11 月起恢复正常。由此可见，79号风机温度均值偏低与数据缺失率无关，也不是机位位置造成的。偏差有可能是温度测点或采集链路异常产生的。
 
-### 内容二：重新建立LSTM以及RNN模型
+### 内容二：重新建立模型
 
 - **起报时刻**：每日 08:00、20:00，共 2 次/天；
 - **预测范围**：起报时刻之后连续 1440 个 10 分钟点（共 10 天）；
@@ -161,12 +161,398 @@ result.to_csv(
 - **LSTM与RNN调优交互图**：<iframe src="LSTM_RNN_调优交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
 [在新窗口打开交互图](LSTM_RNN_调优交互图.html)
 
+```python
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from pathlib import Path
+import plotly.graph_objects as go
+
+OUT=Path(__file__).resolve().parent
+DATA=Path(r'D:\桌面\预测所用数据')
+F=pd.Timedelta(minutes=10)
+H=1440
+TEST=pd.Timestamp('2025-08-01')
+END=pd.Timestamp('2026-06-01')
+VAL=pd.Timestamp('2025-01-01')
+torch.set_num_threads(2)
+files={'温度':('temperature.csv','外界温度中位数','°C'),'湿度':('humidity.csv','机舱湿度中位数','百分点')}
+half_lives=(3,6,12,24,np.inf)
+
+def origins(start,end,warm=False):
+    first=start-(H-1)*F if warm else start
+    g=pd.date_range(first.normalize()+pd.Timedelta(hours=8),end,freq='12h')
+    return g[(g>=first)&(g<end)]
+
+def windows(raw,z,start,end,warm=False):
+    idx=raw.index
+    positions=idx.get_indexer(origins(start,end,warm))
+    filled=z.ffill().to_numpy()
+    observed=z.to_numpy()
+    X=[]; Y=[]; anchors=[]; ps=[]
+    for p in positions:
+        if p<2016 or not np.isfinite(filled[p-2016:p]).all():
+            continue
+        # 历史使用两小时均值，最近一天保留逐小时特征。
+        h=filled[p-2016:p]
+        coarse=h.reshape(168,12).mean(axis=1)
+        recent=h[-144:].reshape(24,6).mean(axis=1)
+        anchor=np.median(h[-6:])
+        last_observed=np.flatnonzero(np.isfinite(observed[:p]))[-1]
+        gap=p-last_observed
+        if gap > 144:
+            last_hour=observed[max(0,last_observed-5):last_observed+1]
+            anchor=np.nanmedian(last_hour)
+        x=np.r_[coarse,recent]
+        features=np.column_stack([x-anchor,np.full(len(x),anchor),
+                                  np.full(len(x),min(gap/144,30)),
+                                  np.r_[np.zeros(168),np.ones(24)]])
+        y=np.full(H,np.nan)
+        n=min(H,len(z)-p,idx.searchsorted(end)-p)
+        if n>0: y[:n]=observed[p:p+n]-anchor
+        if not warm and (n<H or np.isfinite(y).sum()<720):
+            continue
+        X.append(features);Y.append(y);anchors.append(anchor);ps.append(p)
+    return (np.array(X,dtype=np.float32),np.array(Y,dtype=np.float32),
+            np.array(anchors),np.array(ps))
+
+class Net(nn.Module):
+    def __init__(self,kind,width):
+        super().__init__()
+        self.encoder=(nn.LSTM if kind=='LSTM' else nn.RNN)(4,width,batch_first=True)
+        self.head=nn.Linear(width,H)
+    def forward(self,x):
+        h,_=self.encoder(x)
+        return self.head(h[:,-1])
+
+def batch_predict(model,x):
+    with torch.inference_mode():
+        residual=torch.cat([model(b) for b in torch.from_numpy(x).split(32)]).numpy()
+    # 观测超过 24 小时未更新时，使用最近有效观测的水平作为兜底。
+    residual[x[:,-1,2]>1]=0
+    return residual
+
+def historical_profile(z):
+    # 固定使用训练年份。用闰年的月日编号对齐各年历日。
+    mapped=pd.to_datetime('2000-'+z.index.strftime('%m-%d'))
+    days=mapped.dayofyear.to_numpy()-1
+    slots=z.index.hour.to_numpy()*6+z.index.minute.to_numpy()//10
+    train=np.asarray((z.index<VAL)&z.notna())
+    sums=np.zeros((366,144)); counts=np.zeros_like(sums)
+    np.add.at(sums,(days[train],slots[train]),z.to_numpy()[train])
+    np.add.at(counts,(days[train],slots[train]),1)
+    smooth_sums=sum(np.roll(sums,shift,axis=0) for shift in range(-14,15))
+    smooth_counts=sum(np.roll(counts,shift,axis=0) for shift in range(-14,15))
+    profile=np.divide(smooth_sums,smooth_counts,
+                      out=np.full_like(sums,z.loc[z.index<VAL].median()),
+                      where=smooth_counts>0)
+    return profile[days,slots]
+
+def merge(residual,batch,raw,start,end,half,shrink,profile):
+    inputs,_,anchor,positions=batch
+    lo,hi=raw.index.searchsorted([start,end])
+    weights=np.exp2(-np.arange(H)/6/half)
+    total=np.zeros(hi-lo); denom=np.zeros(hi-lo)
+    for r,a,p in zip(residual,anchor,positions):
+        left,right=max(lo,p),min(hi,p+H)
+        sl=slice(left-p,right-p); dest=slice(left-lo,right-lo)
+        total[dest]+=(a+shrink*r[sl])*weights[sl]
+        denom[dest]+=weights[sl]
+    if np.any(denom==0):
+        raise ValueError('预测时间轴存在未覆盖点')
+    combined=total/denom
+    ages=inputs[:,-1,2]
+    target_mix=np.clip((ages-0.5)/1.5,0,1)
+    previous_mix=np.r_[0,target_mix[:-1]]
+    for i in np.flatnonzero((target_mix>0)|(previous_mix>0)):
+        a,p=anchor[i],positions[i]
+        left,right=max(lo,p),min(hi,p+72)
+        if left<right:
+            reference_pos=positions[i-1] if i>0 and previous_mix[i]>target_mix[i] else p
+            reference_anchor=anchor[i-1] if reference_pos!=p else a
+            last_seen=raw.iloc[:reference_pos].last_valid_index()
+            last_pos=raw.index.get_loc(last_seen)
+            # 停采前相对往年同期的温差按 48 小时半衰期逐步衰减。
+            offset=reference_anchor-profile[last_pos]
+            decay=np.exp2(-(np.arange(left,right)-last_pos)/(48*6))
+            seasonal=profile[left:right]+offset*decay
+            progress=(np.arange(left,right)-p)/71
+            ramp=progress**2*(3-2*progress)
+            mix=previous_mix[i]+(target_mix[i]-previous_mix[i])*ramp
+            section=slice(left-lo,right-lo)
+            adjusted=(1-mix)*combined[section]+mix*seasonal
+            if left==p and left>lo:
+                previous=combined[left-lo-1]
+                boundary=previous+profile[left]-profile[left-1]
+                fade=np.maximum(1-(np.arange(left,right)-left)/12,0)**2
+                adjusted+=(boundary-adjusted[0])*fade
+            combined[section]=adjusted
+    return combined
+
+def score(a,b):
+    m=np.isfinite(a)&np.isfinite(b)
+    if not m.any(): return dict(有效点数=0,MSE=np.nan,MAE=np.nan,RMSE=np.nan,R2=np.nan)
+    e=a[m]-b[m]; mse=np.mean(e**2); var=np.var(a[m])
+    return dict(有效点数=int(m.sum()),MSE=mse,MAE=np.mean(abs(e)),RMSE=np.sqrt(mse),R2=1-mse/var if var>0 else np.nan)
+
+def main():
+    rows=[]; chart=go.Figure()
+    val_end=origins(TEST,END,True)[0]
+    for variable,(filename,col,unit) in files.items():
+        print(variable,'读取数据',flush=True)
+        d=pd.read_csv(DATA/filename,encoding='utf-8-sig',usecols=['时间',col])
+        t=pd.to_datetime(d['时间'],format='%Y/%m/%d %H:%M')
+        raw=pd.Series(d[col].to_numpy(float),index=t).sort_index().replace([np.inf,-np.inf],np.nan)
+        raw=raw.reindex(pd.date_range('2023-01-01',END-F,freq=F))
+        train_raw=raw.loc[raw.index<VAL]
+        mean,scale=train_raw.mean(),train_raw.std(ddof=0)
+        z=(raw-mean)/scale
+        profile=historical_profile(z)
+        train=windows(raw,z,pd.Timestamp('2023-01-01'),VAL)
+        val=windows(raw,z,VAL,val_end,True)
+        test=windows(raw,z,TEST,END,True)
+        va=z.loc[(z.index>=VAL)&(z.index<val_end)].to_numpy()
+        actual=raw.loc[raw.index>=TEST]
+        predictions={}
+        baseline=merge(np.zeros_like(test[1]),test,raw,TEST,END,3,0,profile)*scale+mean
+        predictions['最近观测基线']=baseline
+        for kind in ('LSTM','RNN'):
+            best=(np.inf,None)
+            for width in (16,32):
+                torch.manual_seed(42)
+                model=Net(kind,width)
+                opt=torch.optim.Adam(model.parameters(),lr=.002)
+                x,y=train[:2]
+                loader=torch.utils.data.DataLoader(
+                    torch.utils.data.TensorDataset(torch.from_numpy(x),torch.from_numpy(y)),
+                    batch_size=32,shuffle=True)
+                for epoch in range(1,7):
+                    model.train()
+                    for bx,by in loader:
+                        mask=torch.isfinite(by)
+                        loss=(model(bx)[mask]-by[mask]).square().mean()
+                        opt.zero_grad()
+                        loss.backward()
+                        nn.utils.clip_grad_norm_(model.parameters(),1)
+                        opt.step()
+                    model.eval()
+                    pv=batch_predict(model,val[0])
+                    for half in half_lives:
+                        for shrink in (.5,1.):
+                            err=score(va,merge(pv,val,raw,VAL,val_end,half,shrink,profile))['RMSE']
+                            if err<best[0]:
+                                best=(err,(width,epoch,half,shrink,{k:v.clone() for k,v in model.state_dict().items()}))
+                    print(variable,kind,width,epoch,'验证最优 RMSE',round(best[0]*scale,4),flush=True)
+            width,epoch,half,shrink,state=best[1]
+            model=Net(kind,width).eval()
+            model.load_state_dict(state)
+            pred=merge(batch_predict(model,test[0]),test,raw,TEST,END,half,shrink,profile)*scale+mean
+            predictions[kind]=pred
+            print(variable,kind,'选中',width,epoch,half,shrink,'测试',score(actual.to_numpy(),pred),flush=True)
+        print(variable,'基线测试',score(actual.to_numpy(),baseline),flush=True)
+        frame=pd.DataFrame({'实测值':actual,**predictions})
+        for month,part in frame.groupby(frame.index.to_period('M')):
+            for name in predictions:
+                rows.append(dict(变量=variable,月份=str(month),模型=name,
+                                 **score(part['实测值'].to_numpy(),part[name].to_numpy())))
+        if not np.isfinite(frame[['LSTM','RNN']].to_numpy()).all():
+            raise ValueError(f'{variable}的预测曲线存在空点')
+        for name,color in [('实测值','#191919'),('LSTM','#1962cc'),('RNN','#cb5b17')]:
+            chart.add_scattergl(x=frame.index,y=frame[name],mode='lines',name=name,
+                                visible=variable=='温度',line=dict(color=color),connectgaps=False)
+    table=pd.DataFrame(rows).rename(columns={'R2':'R²'})
+    table.to_csv(OUT/'LSTM_RNN_调优月度指标.csv',encoding='utf-8-sig',index=False)
+    chart.update_layout(title='温度 · 调优后滚动预测',template='plotly_white',
+        hovermode='x unified',yaxis_title='温度（°C）',
+        updatemenus=[dict(buttons=[dict(label=v,method='update',args=[
+            {'visible':[k==v for k in files for _ in range(3)]},
+            {'title.text':f'{v} · 调优后滚动预测','yaxis.title.text':f'{v}（{u}）'}])
+            for v,(_,_,u) in files.items()])])
+    chart.update_xaxes(rangeslider_visible=True)
+    chart.write_html(OUT/'LSTM_RNN_调优交互图.html')
+
+if __name__=='__main__':
+    main()
+```
+
 最终，LSTM 与 RNN 的温度 RMSE 分别为 **1.350 °C** 和 **1.349 °C**，湿度 RMSE 分别为 **3.605** 和 **3.604 个百分点**。
 
 #### 2. Prophet 拟合与调参
 
 - **Prophet调优交互图**：<iframe src="Prophet_调优交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
 [在新窗口打开交互图](Prophet_调优交互图.html)
+
+```python
+"""用已缓存的 Prophet 起报，在验证集调集成权重和近期观测校正。"""
+from pathlib import Path
+import hashlib
+import itertools
+import json
+import sqlite3
+from contextlib import closing
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+
+OUT = Path(__file__).resolve().parent
+DATA = Path(r"D:\桌面\预测所用数据")
+FREQ = pd.Timedelta(minutes=10)
+HORIZON = 1440
+VAL = pd.Timestamp("2025-01-01")
+TEST = pd.Timestamp("2025-08-01")
+END = pd.Timestamp("2026-06-01")
+FILES = {
+    "温度": ("temperature.csv", "外界温度中位数", "°C"),
+    "湿度": ("humidity.csv", "机舱湿度中位数", "%"),
+}
+BASE = dict(growth="linear", daily_seasonality=8, weekly_seasonality=3,
+            yearly_seasonality=False, changepoint_prior_scale=.05,
+            seasonality_prior_scale=10.0, uncertainty_samples=0)
+DAILY = dict(BASE, daily_seasonality=4, weekly_seasonality=False)
+CONFIGS = {
+    "原参数": BASE,
+    "仅日周期": dict(BASE, weekly_seasonality=False),
+    "收紧趋势": dict(DAILY, changepoint_prior_scale=.005),
+    "固定斜率趋势": dict(DAILY, n_changepoints=0),
+}
+VERSION = hashlib.sha256((OUT / "prophet_solver_retry.py").read_bytes()
+                         + (OUT / "prophet_lstm.py").read_bytes()).hexdigest()
+LEAD_HOURS = np.arange(1, HORIZON + 1) / 6
+OPTIONS = list(itertools.product((np.inf, 48, 24, 12, 6, 3), (0., .5, 1.)))
+ORIGINAL = (np.inf, 0.)
+
+
+def origins(start, end):
+    first = start - (HORIZON - 1) * FREQ
+    grid = pd.date_range(first.normalize() + pd.Timedelta(hours=8), end, freq="12h")
+    return grid[(grid >= first) & (grid < end)]
+
+
+def read_raw(filename, column):
+    frame = pd.read_csv(DATA / filename, encoding="utf-8-sig", usecols=["时间", column])
+    index = pd.to_datetime(frame["时间"], format="%Y/%m/%d %H:%M")
+    raw = pd.Series(frame[column].to_numpy(dtype=float), index=index).sort_index()
+    return raw.replace([np.inf, -np.inf], np.nan).reindex(
+        pd.date_range("2023-01-01", END - FREQ, freq=FREQ)
+    )
+
+
+def ensemble(raw, cache, start, end, config, options):
+    key_prefix = json.dumps([VERSION, HORIZON, str(FREQ), config], sort_keys=True).encode()
+    index = raw.index
+    observed = raw.dropna()
+    first, last = index.searchsorted([start, end])
+    sums = np.zeros((len(options), last - first))
+    weights = np.zeros_like(sums)
+    doses = np.array([np.exp2(-LEAD_HOURS / half_life) for half_life, _ in options])
+    alphas = np.array([alpha for _, alpha in options])[:, None]
+    correction = np.exp2(-LEAD_HOURS / 12)
+    for origin in origins(start, end):
+        pos = index.get_loc(origin)
+        history = raw.iloc[pos - 2016:pos].dropna()
+        if len(history) < 1008:
+            stop = observed.index.searchsorted(origin)
+            history = observed.iloc[max(0, stop - 2016):stop]
+        signature = hashlib.sha256(
+            key_prefix + pd.util.hash_pandas_object(history).to_numpy().tobytes()
+        ).hexdigest()
+        key = (origin.isoformat(), signature)
+        if key not in cache:
+            raise KeyError(f"{origin} 缺少当前 Prophet 参数的起报缓存")
+        pred = np.asarray(json.loads(cache[key]), dtype=float)
+        if pred.shape != (HORIZON,) or not np.isfinite(pred).all():
+            raise ValueError(f"{origin} 的预测缓存无效")
+        # 校正起报时的水平偏差。资料越旧，校正越弱。
+        last_seen = history.index[-1]
+        age_hours = (origin - last_seen).total_seconds() / 3600
+        recent = history.loc[last_seen - pd.Timedelta(hours=1):]
+        offset = (recent.median() - pred[0]) * np.exp2(-age_hours / 24)
+        left, right = max(first, pos), min(last, pos + HORIZON)
+        target = slice(left - first, right - first)
+        lead = slice(left - pos, right - pos)
+        sums[:, target] += doses[:, lead] * (
+            pred[None, lead] + alphas * offset * correction[None, lead]
+        )
+        weights[:, target] += doses[:, lead]
+    if (weights <= 0).any():
+        raise RuntimeError("存在未覆盖的预测点")
+    return raw.iloc[first:last], sums / weights
+
+
+def metrics(actual, prediction):
+    mask = np.isfinite(actual)
+    y, p = actual[mask], prediction[mask]
+    if not len(y):
+        return dict(有效点数=0, MSE=np.nan, MAE=np.nan, RMSE=np.nan, R2=np.nan)
+    errors = y - p
+    sse = np.square(errors).sum()
+    sst = np.square(y - y.mean()).sum()
+    return dict(有效点数=len(y), MSE=sse / len(y), MAE=np.abs(errors).mean(),
+                RMSE=np.sqrt(sse / len(y)), R2=1 - sse / sst if sst > 0 else np.nan)
+
+
+def main():
+    chart = go.Figure()
+    rows = []
+    val_end = origins(TEST, END)[0]
+    with closing(sqlite3.connect(OUT / "prophet_十天调参回测.sqlite")) as db:
+        for variable, (file, column, unit) in FILES.items():
+            print(f"{variable}｜计算验证集结果", flush=True)
+            cache = {(origin, signature): values for origin, signature, values in db.execute(
+                "SELECT origin, signature, forecast FROM forecasts WHERE variable=?", (variable,)
+            )}
+            raw = read_raw(file, column)
+            best_base = None
+            candidates = []
+            for name, config in CONFIGS.items():
+                actual, predictions = ensemble(raw, cache, VAL, val_end, config, OPTIONS)
+                valid = actual.notna().to_numpy()
+                errors = np.sqrt(np.mean((actual.to_numpy()[None, valid] - predictions[:, valid])**2, axis=1))
+                base_score = errors[0]
+                if best_base is None or base_score < best_base[0]:
+                    best_base = (base_score, name)
+                candidates.append((errors, name))
+            # 保持上一轮选中的 Prophet 本体，仅用验证集选择后处理参数。
+            base_rmse, name = best_base
+            errors = next(values for values, label in candidates if label == name)
+            chosen = int(np.argmin(errors))
+            selected = OPTIONS[chosen]
+            actual, predicted = ensemble(raw, cache, TEST, END, CONFIGS[name], [ORIGINAL, selected])
+            frame = pd.DataFrame({"实测": actual, "原等权": predicted[0], "调优后": predicted[1]})
+            old = metrics(actual.to_numpy(), predicted[0])
+            new = metrics(actual.to_numpy(), predicted[1])
+            print(f"{variable}｜{name}｜半衰期 {selected[0]} 小时，校正系数 {selected[1]}｜"
+                  f"验证 RMSE {base_rmse:.4f} → {errors[chosen]:.4f}｜"
+                  f"测试 RMSE {old['RMSE']:.4f} → {new['RMSE']:.4f}｜{new['有效点数']} 点", flush=True)
+            for month, group in frame.groupby(frame.index.to_period("M")):
+                for method in ("原等权", "调优后"):
+                    rows.append({"变量": variable, "月份": str(month), "方案": method,
+                                 **metrics(group["实测"].to_numpy(), group[method].to_numpy())})
+            for key, color in [("实测", "#161616"), ("原等权", "#a16336"), ("调优后", "#1863cc")]:
+                chart.add_scattergl(x=frame.index, y=frame[key], name=key, mode="lines",
+                                    visible=variable == "温度", line=dict(color=color),
+                                    connectgaps=False)
+    table = pd.DataFrame(rows).rename(columns={"R2": "R²"})
+    table.to_csv(OUT / "Prophet_调优月度对比.csv", index=False, encoding="utf-8-sig")
+    chart.update_layout(
+        title="温度 · Prophet 调优前后", template="plotly_white", hovermode="x unified",
+        yaxis_title="温度（°C）", xaxis_title="时间",
+        updatemenus=[dict(buttons=[
+            dict(label=name, method="update", args=[
+                {"visible": [current == name for current in FILES for _ in range(3)]},
+                {"title.text": f"{name} · Prophet 调优前后", "yaxis.title.text": f"{name}（{unit}）"},
+            ]) for name, (_, _, unit) in FILES.items()
+        ])],
+    )
+    chart.update_xaxes(rangeslider_visible=True)
+    chart.write_html(OUT / "Prophet_调优交互图.html")
+
+
+if __name__ == "__main__":
+    main()
+```
 
 调参后，温度 RMSE 从 **2.749 °C 降至 1.346 °C**，湿度 RMSE 从 **6.663 降至 3.582 个百分点**。
 
@@ -175,11 +561,339 @@ result.to_csv(
 - **TimesFM3.0交互图**：<iframe src="TimesFM30_独立交互图.html" width="100%" height="620" style="border:1px solid #e0e0e0;"></iframe>
 [在新窗口打开交互图](TimesFM30_独立交互图.html)
 
+```python
+"""TimesFM 3.0 零样本回测，和现有 LSTM/RNN 使用相同滚动口径。"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import torch
+
+import tune_lstm_rnn as common
+
+MODEL_ID = "google/timesfm-3.0-pytorch"
+LOOKBACK = 2016
+HALF_LIFE = 6
+
+
+def load_data(filename, column):
+    frame = pd.read_csv(common.DATA / filename, encoding="utf-8-sig",
+                        usecols=["时间", column])
+    times = pd.to_datetime(frame["时间"], format="%Y/%m/%d %H:%M")
+    if times.isna().any() or times.duplicated().any() or times.ne(times.dt.floor("10min")).any():
+        raise ValueError(f"{filename} 含无效、重复或不在10分钟网格上的时间")
+    series = pd.Series(frame[column].to_numpy(dtype=float), index=times).sort_index()
+    grid = pd.date_range("2023-01-01", common.END - common.F, freq=common.F)
+    return series.replace([np.inf, -np.inf], np.nan).reindex(grid)
+
+
+def forecast_batch(evaluator, contexts):
+    outputs = list(evaluator.predict_batch(contexts=contexts, horizon=common.H,
+                                          return_quantiles=False, use_symmetric_averaging=False))
+    values = np.stack([np.asarray(out.forecast, dtype=np.float32) for out in outputs])
+    if values.shape != (len(contexts), common.H) or not np.isfinite(values).all():
+        raise ValueError(f"TimesFM 返回无效预测，形状为 {values.shape}")
+    return values
+
+
+def predict(evaluator, raw, batch, batch_size, cache):
+    inputs, _, anchors, positions = batch
+    filled = raw.ffill().to_numpy(dtype=np.float32)
+    residuals = np.zeros((len(positions), common.H), dtype=np.float32)
+    for start in range(0, len(positions), batch_size):
+        stop = min(start + batch_size, len(positions))
+        pending, contexts = [], []
+        for i in range(start, stop):
+            # 同 LSTM/RNN，超过 24 小时的陈旧输入停用模型残差。
+            if inputs[i, -1, 2] > 1:
+                continue
+            pos = positions[i]
+            context = filled[pos - LOOKBACK:pos]
+            digest = hashlib.sha256(context.tobytes()).hexdigest()
+            path = cache / f"{digest}.npy"
+            if path.exists():
+                result = np.load(path, allow_pickle=False)
+                if result.shape != (common.H,) or not np.isfinite(result).all():
+                    raise ValueError(f"预测缓存无效：{path}")
+                residuals[i] = result - anchors[i]
+            else:
+                pending.append((i, path))
+                contexts.append(context)
+        if pending:
+            values = forecast_batch(evaluator, contexts)
+            for (i, path), result in zip(pending, values):
+                with tempfile.NamedTemporaryFile(dir=cache, suffix=".npy", delete=False) as handle:
+                    np.save(handle, result, allow_pickle=False)
+                    temporary = handle.name
+                os.replace(temporary, path)
+                residuals[i] = result - anchors[i]
+        print(f"  起报 {stop}/{len(positions)}", flush=True)
+    return residuals
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check-only", action="store_true", help="用实际历史检查一个完整1440步窗口")
+    parser.add_argument("--batch-size", type=int, default=2)
+    args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error("--batch-size 必须为正整数")
+    try:
+        from timesfm3 import ModelConfig, TimesFM3Evaluator
+    except ImportError as error:
+        raise SystemExit("请安装 Google 官方 v3.0.0；本脚本依赖 timesfm3。") from error
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cpu":
+        torch.set_num_threads(min(8, os.cpu_count() or 2))
+    cache = common.OUT.parent / "work" / "timesfm3_forecasts_v3"
+    cache.mkdir(parents=True, exist_ok=True)
+    print(f"加载 TimesFM 3.0（{device}）", flush=True)
+    evaluator = TimesFM3Evaluator(ModelConfig(checkpoint_path=MODEL_ID,
+                                             per_core_batch_size=args.batch_size, device=device))
+    chart = go.Figure()
+    rows = []
+    for variable, (filename, column, unit) in common.files.items():
+        raw = load_data(filename, column)
+        batch = common.windows(raw, raw, common.TEST, common.END, warm=True)
+        if args.check_only:
+            pos = batch[3][0]
+            forecast_batch(evaluator, [raw.ffill().iloc[pos - LOOKBACK:pos].to_numpy(dtype=np.float32)])
+            print(f"{variable}：通过 1440 步检查", flush=True)
+            continue
+        print(f"{variable} · TimesFM 3.0", flush=True)
+        residual = predict(evaluator, raw, batch, args.batch_size, cache)
+        fitted = common.merge(residual, batch, raw, common.TEST, common.END,
+                              HALF_LIFE, 1.0, common.historical_profile(raw))
+        actual = raw.loc[raw.index >= common.TEST]
+        if len(fitted) != len(actual) or not np.isfinite(fitted).all():
+            raise ValueError(f"{variable} 测试预测存在空点或错位")
+        frame = pd.DataFrame({"实测值": actual, "TimesFM 3.0": fitted})
+        for month, section in frame.groupby(frame.index.to_period("M")):
+            rows.append({"变量": variable, "月份": str(month), "模型": "TimesFM 3.0",
+                         **common.score(section["实测值"].to_numpy(),
+                                        section["TimesFM 3.0"].to_numpy())})
+        for name, color in [("实测值", "#191919"), ("TimesFM 3.0", "#1962cc")]:
+            chart.add_scattergl(x=frame.index, y=frame[name], name=name, mode="lines",
+                                visible=variable == "温度", line=dict(color=color), connectgaps=False)
+    if args.check_only:
+        return
+    table = pd.DataFrame(rows).rename(columns={"R2": "R²"})
+    table["RMSE月排名"] = table.groupby("变量")["RMSE"].rank(method="min").astype("Int64")
+    table.to_csv(common.OUT / "TimesFM3_月度指标.csv", encoding="utf-8-sig", index=False)
+    chart.update_layout(
+        title="温度 · TimesFM 3.0", template="plotly_white", hovermode="x unified",
+        xaxis_title="时间", yaxis_title="温度（°C）",
+        updatemenus=[dict(buttons=[dict(label=v, method="update", args=[
+            {"visible": [key == v for key in common.files for _ in range(2)]},
+            {"title.text": f"{v} · TimesFM 3.0", "yaxis.title.text": f"{v}（{u}）"},
+        ]) for v, (_, _, u) in common.files.items()])],
+    )
+    chart.update_xaxes(rangeslider_visible=True)
+    chart.write_html(common.OUT / "TimesFM3_交互图.html")
+
+
+if __name__ == "__main__":
+    main()
+```
+
 使用 Google 官方预训练权重，温度和湿度分别输入过去 14 天的序列，各起报输出 1,440 个十分钟预测点。与LSTM以及RNN相同，合并采用 **6 小时半衰期**。
 
 温度 RMSE 为 **1.255 °C**，比 LSTM 和 RNN 低约 **7%**，在六个模型中最低。湿度 RMSE 为 **3.433 个百分点**，与 XGBoost 接近。其湿度 MAE 为 **2.473 个百分点**，是六模型最低值，说明按绝对误差衡量时，TimesFM 3.0 的整体表现更好。 [Google 官方模型说明](https://huggingface.co/google/timesfm-3.0-pytorch)
 
 #### 4. XGBoost 与 TCN
+
+```python
+"""XGBoost and TCN rolling forecasts, and six-model common-sample evaluation."""
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import torch
+from torch import nn
+
+import tune_lstm_rnn as c
+from run_timesfm3 import load_data
+
+OUT=c.OUT
+MODELS=['Prophet','LSTM','RNN','TimesFM 3.0','XGBoost','TCN']
+HALVES=(3,6,12,24,np.inf)
+
+def features(batch, index, stride):
+    x,_,_,positions=batch
+    history=np.c_[x[:, -24:,0], x[:, -1,1:3],
+                  x[:, :168,0].reshape(-1,14,12).mean(axis=2)]
+    lead=np.arange(0,c.H,stride)
+    slots=(index[positions].hour.to_numpy()[:,None]*6+lead)%144
+    return np.column_stack([
+        np.repeat(history,len(lead),axis=0),np.tile(lead/144,len(x)),
+        np.sin(slots.ravel()*2*np.pi/144),np.cos(slots.ravel()*2*np.pi/144),
+    ]).astype(np.float32)
+
+class TCN(nn.Module):
+    def __init__(self,width):
+        super().__init__()
+        self.input=nn.Conv1d(4,width,1)
+        self.layers=nn.ModuleList(nn.Conv1d(width,width,3,dilation=dilation)
+                                  for dilation in (1,2,4,8,16,32,64))
+        self.head=nn.Linear(width,c.H)
+    def forward(self,x):
+        x=self.input(x.transpose(1,2))
+        for layer in self.layers:
+            pad=2*layer.dilation[0]
+            x=x+torch.tanh(layer(nn.functional.pad(x,(pad,0))))
+        return self.head(x[:,:,-1])
+
+def aggregate(values,batch,raw,start,end,half,profile):
+    values=values.copy()
+    values[batch[0][:,-1,2]>1]=0
+    return c.merge(values,batch,raw,start,end,half,1,profile)
+
+def tune(model_name, raw, z, train, val, test, val_end, profile):
+    from xgboost import XGBRegressor
+    actual=z.loc[(z.index>=c.VAL)&(z.index<val_end)].to_numpy()
+    best=(np.inf,None,None,None)
+    def consider(values,config,model):
+        nonlocal best
+        for half in HALVES:
+            pred=aggregate(values,val,raw,c.VAL,val_end,half,profile)
+            error=c.score(actual,pred)['RMSE']
+            if error<best[0]:
+                saved={k:v.detach().clone() for k,v in model.state_dict().items()} if model_name=='TCN' else model
+                best=(error,config,half,saved)
+    if model_name=='XGBoost':
+        stride=6
+        xx=features(train,raw.index,stride)
+        yy=train[1][:,::stride].ravel()
+        valid=np.isfinite(yy)
+        val_x=features(val,raw.index,1)
+        for depth in (3,5):
+            model=XGBRegressor(n_estimators=160,max_depth=depth,learning_rate=.05,
+                               tree_method='hist',n_jobs=6,random_state=42)
+            model.fit(xx[valid],yy[valid])
+            consider(model.predict(val_x).reshape(-1,c.H),depth,model)
+        _,config,half,model=best
+        result=model.predict(features(test,raw.index,1)).reshape(-1,c.H)
+    else:
+        loader=torch.utils.data.DataLoader(
+            torch.utils.data.TensorDataset(*map(torch.from_numpy,train[:2])),batch_size=32,shuffle=True)
+        for width in (16,32):
+            torch.manual_seed(42)
+            model=TCN(width)
+            optimizer=torch.optim.Adam(model.parameters(),lr=.001)
+            for epoch in range(1,7):
+                model.train()
+                for x,y in loader:
+                    mask=torch.isfinite(y)
+                    loss=(model(x)[mask]-y[mask]).square().mean()
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(),1)
+                    optimizer.step()
+                model.eval()
+                consider(c.batch_predict(model,val[0]),(width,epoch),model)
+                print('TCN',width,epoch,'验证最优',round(best[0],4),flush=True)
+        _,config,half,state=best
+        model=TCN(config[0]).eval()
+        model.load_state_dict(state)
+        result=c.batch_predict(model,test[0])
+    print(model_name,'所选参数',config,'半衰期',half,flush=True)
+    return aggregate(result,test,raw,c.TEST,c.END,half,profile)
+
+def traces(filename):
+    html=(OUT/filename).read_text(encoding='utf-8')
+    call=re.search(r'Plotly\.newPlot\(\s*"[^"]+",\s*',html)
+    return json.JSONDecoder().raw_decode(html[call.end():])[0]
+
+def series(trace):
+    data=trace['y']
+    if isinstance(data,dict):
+        data=np.frombuffer(base64.b64decode(data['bdata']),dtype=data['dtype'])
+    return pd.Series(data,index=pd.to_datetime(trace['x']),dtype=float)
+
+def prior():
+    result={v:{} for v in c.files}
+    for filename, per_variable, model_names in [
+        ('LSTM_RNN_调优交互图.html',3,{'LSTM':'LSTM','RNN':'RNN'}),
+        ('TimesFM3_交互图.html',2,{'TimesFM 3.0':'TimesFM 3.0'}),
+        ('Prophet_调优交互图.html',3,{'调优后':'Prophet'}),
+    ]:
+        found=traces(filename)
+        for i,variable in enumerate(c.files):
+            for tr in found[i*per_variable:(i+1)*per_variable]:
+                if tr['name'] in model_names:
+                    result[variable][model_names[tr['name']]]=series(tr)
+    return result
+
+def export(frames):
+    overall=[]; monthly=[]; diagnostics=[]; chart=go.Figure()
+    for variable,frame in frames.items():
+        valid=frame[['实测值',*MODELS]].notna().all(axis=1)
+        paired=frame.loc[valid]
+        for name in MODELS:
+            overall.append(dict(变量=variable,模型=name,**c.score(paired['实测值'].to_numpy(),paired[name].to_numpy())))
+        for month,block in frame.groupby(frame.index.to_period('M')):
+            matched=block.loc[valid.reindex(block.index)]
+            actual=matched['实测值'].to_numpy()
+            d12=block['实测值'].diff(72).abs()
+            diagnostics.append(dict(变量=variable,月份=str(month),有效点数=len(actual),
+                                    交集覆盖率=len(actual)/len(block),
+                                    实测标准差=np.std(actual) if len(actual) else np.nan,
+                                    十二小时温湿变化MAE=d12.mean(),
+                                    十二小时温湿变化P90=d12.quantile(.9)))
+            for name in MODELS:
+                monthly.append(dict(变量=variable,月份=str(month),模型=name,
+                                    **c.score(actual,matched[name].to_numpy())))
+        for name in ['实测值',*MODELS]:
+            chart.add_scattergl(x=frame.index,y=frame[name],name=name,mode='lines',
+                                visible=variable=='温度',connectgaps=False)
+    for records,filename in [(overall,'六模型总览.csv'),(monthly,'六模型月度指标.csv'),
+                             (diagnostics,'六模型月度诊断.csv')]:
+        pd.DataFrame(records).rename(columns={'R2':'R²'}).to_csv(OUT/filename,index=False,encoding='utf-8-sig')
+    chart.update_layout(template='plotly_white',title='温度 · 六模型滚动预测',hovermode='x unified',
+        yaxis_title='温度（°C）',updatemenus=[dict(buttons=[
+            dict(label=v,method='update',args=[
+                {'visible':[key==v for key in frames for _ in range(7)]},
+                {'title.text':f'{v} · 六模型滚动预测','yaxis.title.text':f'{v}（{unit}）'}])
+            for v,(_,_,unit) in c.files.items()])])
+    chart.update_xaxes(rangeslider_visible=True)
+    chart.write_html(OUT/'六模型对比交互图.html')
+
+def main():
+    previous=prior()
+    val_end=c.origins(c.TEST,c.END,True)[0]
+    frames={}
+    for variable,(filename,column,_) in c.files.items():
+        print(variable,'开始',flush=True)
+        raw=load_data(filename,column)
+        initial=raw.loc[raw.index<c.VAL]
+        mean,scale=initial.mean(),initial.std(ddof=0)
+        z=(raw-mean)/scale
+        profile=c.historical_profile(z)
+        train=c.windows(raw,z,pd.Timestamp('2023-01-01'),c.VAL)
+        val=c.windows(raw,z,c.VAL,val_end,True)
+        test=c.windows(raw,z,c.TEST,c.END,True)
+        fields={name:tune(name,raw,z,train,val,test,val_end,profile)*scale+mean
+                for name in ('XGBoost','TCN')}
+        frame=raw.loc[c.TEST:].rename('实测值').to_frame()
+        for name,forecast in {**previous[variable],**fields}.items():
+            frame[name]=forecast
+        assert np.isfinite(frame[MODELS].to_numpy()).all()
+        frames[variable]=frame
+    export(frames)
+
+if __name__=='__main__':
+    main()
+```
 
 ##### XGBoost
 
