@@ -14,6 +14,526 @@
 
 每天仍在 **08:00、20:00** 起报，每批输出未来 **1440 个十分钟点**。同一时刻收到几批，就对这些预测取算术平均。20 批齐全时每批占 5%。每批预测先以训练年份的往年同期曲线为基准，加入逐步衰减的近期距平和网络残差。下表中的残差倍率属于**单批预测内部的校准参数**。合并阶段每批的系数为 1 除以可用批数。
 
+# ===================== 等权 LSTM + RNN 完整代码 =====================
+# 每12小时预测未来10天，共1440个点
+# 每个点对所有覆盖它的预测批次做等权平均
+
+```python
+import os
+import random
+import warnings
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import plotly.graph_objects as go
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+warnings.filterwarnings("ignore")
+
+# ===================== 参数 =====================
+TEMP_FILE = r"D:\桌面\预测所用数据\temperature.csv"
+HUM_FILE  = r"D:\桌面\预测所用数据\humidity.csv"
+
+OUT_DIR = r"D:\桌面\等权模型结果"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+FREQ = "10min"
+HORIZON = 10 * 24 * 6          # 未来10天，1440点
+LOOKBACK = 14 * 24 * 6         # 使用过去14天
+ORIGIN_STEP = 12 * 6            # 每12小时预测一次
+BATCH_SIZE = 16
+EPOCHS = 40
+PATIENCE = 8
+SEED = 42
+
+TRAIN_START = "2023-01-01"
+TRAIN_END   = "2025-01-01"
+VAL_START   = "2025-01-10 20:00"
+VAL_END     = "2025-08-01"
+TEST_START  = "2025-08-01"
+TEST_END    = "2026-06-01"
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+print("当前设备：", DEVICE)
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+# ===================== 读取数据 =====================
+def read_series(path):
+    df = pd.read_csv(path, encoding="utf-8-sig")
+
+    time_col = None
+    for c in df.columns:
+        try:
+            t = pd.to_datetime(df[c], errors="coerce")
+            if t.notna().sum() > len(df) * 0.8:
+                time_col = c
+                break
+        except:
+            pass
+
+    if time_col is None:
+        raise ValueError(f"无法识别时间列：{path}")
+
+    value_cols = [c for c in df.columns if c != time_col]
+    value_col = value_cols[0]
+
+    s = pd.Series(
+        pd.to_numeric(df[value_col], errors="coerce").to_numpy(),
+        index=pd.to_datetime(df[time_col])
+    ).sort_index()
+
+    s = s[~s.index.duplicated(keep="last")]
+    s = s.resample(FREQ).mean()
+    return s
+
+# ===================== 特征构造 =====================
+def make_features(series):
+    idx = series.index
+    filled = series.ffill()
+
+    # 只用训练集统计量填补最前面的缺失值
+    train_part = filled.loc[:TRAIN_END]
+    fill_value = train_part.median()
+    filled = filled.fillna(fill_value)
+
+    x = filled.to_numpy(dtype=np.float32)
+
+    minute_day = idx.hour * 60 + idx.minute
+    day_angle = 2 * np.pi * minute_day / 1440
+
+    day_year = idx.dayofyear
+    year_angle = 2 * np.pi * day_year / 365.25
+
+    features = np.column_stack([
+        x,
+        np.sin(day_angle),
+        np.cos(day_angle),
+        np.sin(year_angle),
+        np.cos(year_angle)
+    ]).astype(np.float32)
+
+    return features, series.to_numpy(dtype=np.float32)
+
+# ===================== 模型 =====================
+class ForecastNet(nn.Module):
+    def __init__(self, model_type, input_size=5, hidden_size=64):
+        super().__init__()
+
+        if model_type == "LSTM":
+            self.rnn = nn.LSTM(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                num_layers=2,
+                batch_first=True,
+                dropout=0.15
+            )
+        else:
+            self.rnn = nn.RNN(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                num_layers=2,
+                batch_first=True,
+                nonlinearity="tanh",
+                dropout=0.15
+            )
+
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(hidden_size, HORIZON)
+        )
+
+    def forward(self, x):
+        out, _ = self.rnn(x)
+        last = out[:, -1, :]
+        return self.head(last)
+
+# ===================== 生成样本 =====================
+def make_samples(features, raw_values, index, start, end, scaler):
+    start = pd.Timestamp(start)
+    end = pd.Timestamp(end)
+
+    origins = pd.date_range(
+        start=start,
+        end=end - pd.Timedelta(minutes=10 * HORIZON),
+        freq=pd.Timedelta(minutes=10 * ORIGIN_STEP)
+    )
+
+    xs, ys, origin_positions = [], [], []
+
+    for origin in origins:
+        if origin not in index:
+            continue
+
+        p = index.get_loc(origin)
+        if p < LOOKBACK or p + HORIZON >= len(index):
+            continue
+
+        hist = features[p - LOOKBACK:p].copy()
+        target = raw_values[p:p + HORIZON].copy()
+
+        hist[:, 0] = scaler.transform(hist[:, [0]]).ravel()
+        target_scaled = scaler.transform(
+            np.nan_to_num(target, nan=np.nanmedian(target))[:, None]
+        ).ravel()
+
+        xs.append(hist)
+        ys.append(target_scaled)
+        origin_positions.append(p)
+
+    if not xs:
+        raise RuntimeError(f"{start} 到 {end} 没有生成有效样本")
+
+    return (
+        torch.tensor(np.array(xs), dtype=torch.float32),
+        torch.tensor(np.array(ys), dtype=torch.float32),
+        np.array(origin_positions)
+    )
+
+# ===================== 训练 =====================
+def train_model(model_type, train_data, val_data):
+    x_train, y_train, _ = train_data
+    x_val, y_val, _ = val_data
+
+    model = ForecastNet(model_type).to(DEVICE)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=0.001,
+        weight_decay=1e-5
+    )
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=0.5,
+        patience=3
+    )
+
+    best_loss = np.inf
+    best_state = None
+    wait = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        order = torch.randperm(len(x_train))
+        train_losses = []
+
+        for i in range(0, len(order), BATCH_SIZE):
+            ids = order[i:i + BATCH_SIZE]
+            xb = x_train[ids].to(DEVICE)
+            yb = y_train[ids].to(DEVICE)
+
+            pred = model(xb)
+
+            # 对真实缺失的目标点不计算损失
+            mask = torch.isfinite(yb)
+            loss = ((pred[mask] - yb[mask]) ** 2).mean()
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+            train_losses.append(loss.item())
+
+        model.eval()
+        with torch.no_grad():
+            val_pred = model(x_val.to(DEVICE)).cpu()
+            val_mask = torch.isfinite(y_val)
+            val_loss = ((val_pred[val_mask] - y_val[val_mask]) ** 2).mean().item()
+
+        scheduler.step(val_loss)
+
+        print(
+            f"{model_type} | "
+            f"Epoch {epoch:02d}/{EPOCHS} | "
+            f"训练损失={np.mean(train_losses):.5f} | "
+            f"验证损失={val_loss:.5f}"
+        )
+
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
+            wait = 0
+        else:
+            wait += 1
+            if wait >= PATIENCE:
+                print(f"{model_type} 提前停止")
+                break
+
+    model.load_state_dict(best_state)
+    model.to(DEVICE)
+    return model
+
+# ===================== 等权预测 =====================
+def equal_weight_predict(model, data, scaler, index, raw_values):
+    x, _, positions = data
+    model.eval()
+
+    with torch.no_grad():
+        pred_scaled = model(x.to(DEVICE)).cpu().numpy()
+
+    pred = scaler.inverse_transform(
+        pred_scaled.reshape(-1, 1)
+    ).reshape(pred_scaled.shape)
+
+    total = np.zeros(len(index), dtype=float)
+    count = np.zeros(len(index), dtype=float)
+
+    for i, p in enumerate(positions):
+        left = p
+        right = min(p + HORIZON, len(index))
+        n = right - left
+
+        total[left:right] += pred[i, :n]
+        count[left:right] += 1
+
+    result = np.full(len(index), np.nan)
+    valid = count > 0
+    result[valid] = total[valid] / count[valid]
+
+    return result
+
+# ===================== 指标 =====================
+def calc_metrics(actual, pred, index, start, end, model_name, variable):
+    mask_range = (index >= pd.Timestamp(start)) & (index < pd.Timestamp(end))
+    mask = mask_range & np.isfinite(actual) & np.isfinite(pred)
+
+    if mask.sum() == 0:
+        return {
+            "变量": variable,
+            "模型": model_name,
+            "MSE": np.nan,
+            "MAE": np.nan,
+            "RMSE": np.nan,
+            "R2": np.nan,
+            "有效点数": 0
+        }
+
+    y_true = actual[mask]
+    y_pred = pred[mask]
+
+    return {
+        "变量": variable,
+        "模型": model_name,
+        "MSE": mean_squared_error(y_true, y_pred),
+        "MAE": mean_absolute_error(y_true, y_pred),
+        "RMSE": np.sqrt(mean_squared_error(y_true, y_pred)),
+        "R2": r2_score(y_true, y_pred),
+        "有效点数": int(mask.sum())
+    }
+
+# ===================== 交互图 =====================
+def make_html(result, variable, path):
+    fig = go.Figure()
+
+    for split in ["训练集", "验证集", "测试集"]:
+        part = result[result["数据集"] == split]
+
+        fig.add_trace(go.Scattergl(
+            x=part["时间"],
+            y=part["实际值"],
+            mode="lines",
+            name=f"{split}-实际值",
+            visible=(split == "测试集")
+        ))
+
+        fig.add_trace(go.Scattergl(
+            x=part["时间"],
+            y=part["LSTM"],
+            mode="lines",
+            name=f"{split}-LSTM等权预测",
+            visible=(split == "测试集")
+        ))
+
+        fig.add_trace(go.Scattergl(
+            x=part["时间"],
+            y=part["RNN"],
+            mode="lines",
+            name=f"{split}-RNN等权预测",
+            visible=(split == "测试集")
+        ))
+
+    buttons = []
+    for selected in ["训练集", "验证集", "测试集"]:
+        visible = []
+        for split in ["训练集", "验证集", "测试集"]:
+            visible += [split == selected] * 3
+
+        buttons.append({
+            "label": selected,
+            "method": "update",
+            "args": [
+                {"visible": visible},
+                {"title": f"{variable}：{selected}实际值与等权预测"}
+            ]
+        })
+
+    fig.update_layout(
+        title=f"{variable}：测试集实际值与等权预测",
+        xaxis_title="时间",
+        yaxis_title=variable,
+        hovermode="x unified",
+        template="plotly_white",
+        updatemenus=[{
+            "buttons": buttons,
+            "direction": "down",
+            "x": 1.02,
+            "y": 1.15
+        }],
+        legend=dict(orientation="h")
+    )
+
+    fig.write_html(path, include_plotlyjs="cdn")
+    print("交互图已保存：", path)
+
+# ===================== 主程序 =====================
+all_metrics = []
+
+for variable, file in {
+    "温度": TEMP_FILE,
+    "湿度": HUM_FILE
+}.items():
+
+    print("\n" + "=" * 70)
+    print(f"开始处理：{variable}")
+    print("=" * 70)
+
+    series = read_series(file)
+    features, raw_values = make_features(series)
+    index = series.index
+
+    # 只用训练集拟合标准化器，避免数据泄露
+    train_mask = index < pd.Timestamp(TRAIN_END)
+    scaler = StandardScaler()
+    scaler.fit(raw_values[train_mask][np.isfinite(raw_values[train_mask])].reshape(-1, 1))
+
+    train_data = make_samples(
+        features, raw_values, index,
+        TRAIN_START, TRAIN_END, scaler
+    )
+
+    val_data = make_samples(
+        features, raw_values, index,
+        VAL_START, VAL_END, scaler
+    )
+
+    test_data = make_samples(
+        features, raw_values, index,
+        TEST_START, TEST_END, scaler
+    )
+
+    predictions = {}
+
+    for model_type in ["LSTM", "RNN"]:
+        print(f"\n训练 {variable}-{model_type}")
+
+        model = train_model(
+            model_type,
+            train_data,
+            val_data
+        )
+
+        predictions[model_type] = equal_weight_predict(
+            model,
+            test_data,
+            scaler,
+            index,
+            raw_values
+        )
+
+        # 训练集和验证集指标
+        for split_name, split_start, split_end, split_data in [
+            ("训练集", TRAIN_START, TRAIN_END, train_data),
+            ("验证集", VAL_START, VAL_END, val_data),
+            ("测试集", TEST_START, TEST_END, test_data)
+        ]:
+            pred_split = equal_weight_predict(
+                model,
+                split_data,
+                scaler,
+                index,
+                raw_values
+            )
+
+            all_metrics.append(
+                calc_metrics(
+                    raw_values,
+                    pred_split,
+                    index,
+                    split_start,
+                    split_end,
+                    model_type,
+                    variable
+                ) | {"数据集": split_name}
+            )
+
+    # 汇总结果表
+    result = pd.DataFrame({
+        "时间": index,
+        "实际值": raw_values,
+        "LSTM": predictions["LSTM"],
+        "RNN": predictions["RNN"]
+    })
+
+    result["数据集"] = "其他"
+    result.loc[
+        (result["时间"] >= pd.Timestamp(TRAIN_START)) &
+        (result["时间"] < pd.Timestamp(TRAIN_END)),
+        "数据集"
+    ] = "训练集"
+
+    result.loc[
+        (result["时间"] >= pd.Timestamp(VAL_START)) &
+        (result["时间"] < pd.Timestamp(VAL_END)),
+        "数据集"
+    ] = "验证集"
+
+    result.loc[
+        (result["时间"] >= pd.Timestamp(TEST_START)) &
+        (result["时间"] < pd.Timestamp(TEST_END)),
+        "数据集"
+    ] = "测试集"
+
+    result.to_csv(
+        os.path.join(OUT_DIR, f"{variable}_等权预测结果.csv"),
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    make_html(
+        result,
+        variable,
+        os.path.join(OUT_DIR, f"{variable}_等权预测交互图.html")
+    )
+
+# ===================== 保存指标 =====================
+metrics_df = pd.DataFrame(all_metrics)
+
+metrics_df = metrics_df[
+    ["变量", "数据集", "模型", "MSE", "MAE", "RMSE", "R2", "有效点数"]
+]
+
+metrics_df.to_csv(
+    os.path.join(OUT_DIR, "LSTM_RNN_等权模型指标.csv"),
+    index=False,
+    encoding="utf-8-sig"
+)
+
+print("\n全部完成")
+print("指标文件：", os.path.join(OUT_DIR, "LSTM_RNN_等权模型指标.csv"))
+print("结果目录：", OUT_DIR)
+display(metrics_df)
+```
+
 | 变量 | 模型 | 隐层宽度 | 学习率 | 训练轮次 | 近期距平衰减半衰期 | 第 1–2 天残差倍率 | 第 3–7 天 | 第 8–10 天 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 温度 | LSTM | 64 | 0.001 | 39 | 144 小时 | 5.000 | 0.000 | 3.737 |
